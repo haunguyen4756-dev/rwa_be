@@ -34,6 +34,7 @@
  *  WRITE_SEC 600 (Firestore write interval) | RETENTION_DAYS 30 | FINNHUB_KEY (backup stock prices)
  *  COLLECT=0 (never write to Firestore) | WARM=0 (no background refresh) | MIN_TVL 100
  *  INCLUDE_CRYPTO=1 also lists crypto pools such as WETH or WBTC (by default only real-world assets are listed)
+ *  RPC_56, RPC_4663  your own RPC URL for the tokenized stock oracle check | STOCK_CHECK=0 turns it off
  *  Free Firestore allows 20,000 writes per day. Writes per day = chains x MAX_POOLS x (86400 / WRITE_SEC).
  *  The defaults (3 chains x 30 pools every 10 min) use about 13,000.
  */
@@ -243,8 +244,10 @@ function cachedRef(src, id) {
   e.p.then(v => { e.v = v; }, () => { if (refCache.get(k) === e) refCache.delete(k); });
   return e.p;
 }
+const bstocks = new Set(); // symbols confirmed on-chain as Binance bStocks (NVDAB is NVDA)
 const candidates = sym => {
-  const s = sym.toUpperCase(), c = new Set([s]);
+  const s = sym.toUpperCase(), c = new Set(bstocks.has(s) && s.endsWith('B') ? [s.slice(0, -1), s] : [s]);
+  if (/^[A-Z]{2,5}B$/.test(s)) c.add(s.slice(0, -1)); // bStocks add a B; the price check below rejects a wrong match
   for (const re of [/(ON|\.R|\.D|\.S|X)$/, /^(X|B)/]) { const t = s.replace(re, ''); if (t && t !== s) c.add(t); }
   return [...c].filter(x => /^[A-Z.\-=]{1,8}$/.test(x));
 };
@@ -281,6 +284,100 @@ async function resolveRefs(symInfo, deadline) {
   const syms = [...symInfo.keys()].slice(0, 80), refs = {}; let n = 0;
   await Promise.all(Array.from({ length: 16 }, async () => { while (n < syms.length) { const s = syms[n++]; refs[s] = await getRef(s, symInfo.get(s).fiat, deadline); } }));
   return refs;
+}
+
+/* ================= tokenized stock oracle check =================
+   Metric requires stock pools to be priced through its Multiplier Oracle. Read on-chain with Multicall3.
+   Addresses: Metricxyz/oracle-contracts, docs/DEPLOYMENTS.md */
+const MULTICALL = '0xcA11bde05977b3631167028862bE2a173976CA11', MULT_ORACLE = '0x6c38232b0597ef335bcdc86029cdc9e23a17f166';
+const STOCKS = {
+  56: { adapter: '0xaa1ae94f4dc01134788b5f287476b3842334eb75', getter: '0xabd13afe', rpc: ['https://bsc-rpc.publicnode.com', 'https://1rpc.io/bnb', 'https://bsc-dataseed.binance.org'] },  // getter: pauseManager()
+  4663: { adapter: '0x6aead2dd4ca8f30b1720ec3a7b5852a4787032a0', getter: '0x7706ba52', rpc: ['https://rpc.mainnet.chain.robinhood.com'] }                                              // getter: oraclePaused()
+};
+const STOCK_ON = ENV.STOCK_CHECK !== '0', STOCK_CODES = ['multiplier_token_unscaled', 'multiplier_feed_miswired'];
+const stockCache = new Map(), stockRuns = new Map();
+const w32 = x => BigInt(x).toString(16).padStart(64, '0'), hexAddr = w => '0x' + w.slice(-40).toLowerCase(), shortA = a => a.slice(0, 6) + '…' + a.slice(-4);
+const stockId = (chain, m) => [chain, m.priceProviderAddress, m.token0, m.token1].join(':').toLowerCase();
+async function ethCall(chain, to, data) {
+  const urls = (ENV['RPC_' + chain] ? [ENV['RPC_' + chain]] : []).concat(STOCKS[chain].rpc);
+  let err;
+  for (let k = 0; k < 2; k++) {
+    for (const u of urls) {
+      try {
+        const j = await getJSON(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }) }, 1);
+        if (j.error || !j.result) throw new Error((j.error && j.error.message) || 'empty RPC response');
+        return j.result;
+      } catch (e) { err = e; }
+    }
+    await sleep(800);
+  }
+  throw err;
+}
+/* Many calls to many contracts in one request. A reverted call gives null; a failed request throws. */
+async function manyCalls(chain, calls) {
+  const out = [];
+  for (let from = 0; from < calls.length; from += 120) {
+    const part = calls.slice(from, from + 120);
+    const items = part.map(([to, d]) => { const b = d.slice(2); return w32(to) + w32(1) + w32(96) + w32(b.length / 2) + b.padEnd(Math.ceil(b.length / 64) * 64, '0'); });
+    let off = items.length * 32;
+    const heads = items.map(x => { const h = w32(off); off += x.length / 2; return h; });
+    const w = (await ethCall(chain, MULTICALL, '0x82ad56cb' + w32(32) + w32(items.length) + heads.join('') + items.join(''))).slice(2).match(/.{64}/g) || [];
+    const num = i => Number('0x' + w[i]), base = num(0) / 32;
+    if (num(base) !== part.length) throw new Error('short multicall response');
+    part.forEach((_, i) => { const at = base + 1 + num(base + 1 + i) / 32, len = num(at + 2); out.push(num(at) && len >= 32 ? w.slice(at + 3, at + 3 + Math.floor(len / 32)) : null); });
+  }
+  return out;
+}
+/* list: metadata rows. Writes {st, why, m0, m1, at} to stockCache. st: none | ok | old | missing | unknown; m0/m1: uiMultiplier of each stock leg. */
+async function checkStockPools(chain, list) {
+  const cfg = STOCKS[chain], put = (r, st, why) => stockCache.set(r.id, { st, why, m0: r.m0 || null, m1: r.m1 || null, at: Date.now() });
+  const rows = list.filter(m => ADDR.test(m.priceProviderAddress || '') && ADDR.test(m.token0 || '') && ADDR.test(m.token1 || ''))
+    .map(m => ({ id: stockId(chain, m), provider: m.priceProviderAddress, t0: m.token0.toLowerCase(), t1: m.token1.toLowerCase() }));
+  const tokens = [...new Set(rows.flatMap(r => [r.t0, r.t1]))];
+  const kinds = await manyCalls(chain, tokens.flatMap(t => [[t, '0xa60bf13d'], [t, cfg.getter]]));
+  const mults = new Map(); // stock tokens only -> multiplier
+  tokens.forEach((t, i) => { const m = kinds[2 * i]; if (m && kinds[2 * i + 1]) mults.set(t, Number(BigInt('0x' + m[0])) / 1e18); });
+  const stocks = [];
+  for (const r of rows) {
+    r.s0 = mults.has(r.t0); r.s1 = mults.has(r.t1); r.m0 = mults.get(r.t0); r.m1 = mults.get(r.t1);
+    if (r.s0 || r.s1) stocks.push(r); else put(r, 'none', '');
+  }
+  const got = await manyCalls(chain, stocks.flatMap(r => ['0xc679ce4b', '0x99b447af', '0x23e6ff04', '0x05cdccbf'].map(x => [r.provider, x])));
+  const wired = [];
+  stocks.forEach((r, i) => {
+    const [o, base, plain, quote] = got.slice(4 * i, 4 * i + 4);
+    if (!o) return put(r, 'unknown', 'The price provider does not expose its oracle');
+    if (hexAddr(o[0]) !== MULT_ORACLE) return put(r, 'missing', 'Priced by oracle ' + shortA(hexAddr(o[0])) + ', not the Multiplier Oracle');
+    r.need = []; // every stock leg needs its own feed bound to that token
+    if (r.s0) r.need.push([r.t0, base || plain]);
+    if (r.s1) r.need.push([r.t1, quote]);
+    wired.push(r);
+  });
+  const ids = [...new Set(wired.flatMap(r => r.need.map(n => n[1] && n[1][0]).filter(Boolean)))];
+  const feeds = await manyCalls(chain, ids.map(id => [MULT_ORACLE, '0xe90f1a43' + id])), byId = new Map(ids.map((id, i) => [id, feeds[i]]));
+  for (const r of wired) {
+    let st = 'ok', why = 'Multiplier Oracle, current adapter';
+    for (const [tok, id] of r.need) {
+      const f = id && byId.get(id[0]);
+      if (!f || f.length < 3) { st = 'unknown'; why = 'A price feed could not be read'; break; }
+      if (hexAddr(f[1]) !== tok) { st = 'missing'; why = 'No feed bound to stock token ' + shortA(tok) + ', so its multiplier is not applied'; break; }
+      if (hexAddr(f[2]) !== cfg.adapter) { st = 'old'; why = 'Multiplier Oracle, older adapter'; }
+    }
+    put(r, st, why);
+  }
+}
+/* Refreshes due entries, one run per chain at a time. Results are kept 10 minutes (1 minute if unknown). */
+function refreshStocks(chain, meta) {
+  if (!STOCK_ON || !STOCKS[chain]) return Promise.resolve();
+  if (stockRuns.has(chain)) return stockRuns.get(chain);
+  const due = meta.filter(m => { const x = stockCache.get(stockId(chain, m)); return !x || Date.now() - x.at > (x.st === 'unknown' ? 6e4 : 6e5); });
+  if (!due.length) return Promise.resolve();
+  const run = checkStockPools(chain, due).catch(e => {
+    console.error('stock oracle check', chain, e.message);
+    for (const m of due) { const id = stockId(chain, m), old = stockCache.get(id); stockCache.set(id, old && old.st !== 'unknown' ? { ...old, at: Date.now() - 5.4e5 } : { st: 'unknown', why: 'The chain could not be read', at: Date.now() }); }
+  }).finally(() => stockRuns.delete(chain));
+  stockRuns.set(chain, run);
+  return run;
 }
 
 /* ================= per-pool tracking: staleness and reaction lag ================= */
@@ -344,10 +441,13 @@ async function build(chain, opt = {}) {
     return { m, bi, a: String(m.poolAddress).toLowerCase(), sym: (bi ? m.token1Symbol : m.token0Symbol) || '?' };
   }).filter(p => { const k = p.sym.toUpperCase(); return !STABLE.has(k) && (INCLUDE_CRYPTO || !NON_RWA.has(k)); });
   for (const p of pools) { const a = rh.byAddr.get(String(p.bi ? p.m.token1 : p.m.token0).toLowerCase()); if (a) rh.alias.set(p.sym.toUpperCase(), a.sym); }
+  const quotesP = quotesFor(chain, pools.map(p => p.m.poolAddress));
+  const stockRun = refreshStocks(chain, pools.map(p => p.m));
+  if (!opt.fast) await Promise.race([stockRun, sleep(+ENV.STOCK_WAIT_MS || 5000)]); // a slow RPC never holds the page back for long
+  if (String(chain) === '56') for (const p of pools) { const x = stockCache.get(stockId(chain, p.m)), k = p.sym.toUpperCase(); if (x && (p.bi ? x.m1 : x.m0) && !bstocks.has(k)) { bstocks.add(k); fails.delete(k); } }
   const symInfo = new Map();
   for (const p of pools) if (!symInfo.has(p.sym)) symInfo.set(p.sym, { fiat: p.bi ? p.m.token1FiatPrice : p.m.token0FiatPrice });
   let partial = false;
-  const quotesP = quotesFor(chain, pools.map(p => p.m.poolAddress));
   const refsP = opt.fast
     ? Promise.resolve().then(() => {
         const r = {};
@@ -362,7 +462,7 @@ async function build(chain, opt = {}) {
   for (const p of pools) {
     const m = p.m, q = quotes.get(p.a) || {}, ref = refs[p.sym] || null, k = p.sym.toUpperCase(), bi = p.bi;
     const rhA = rh.byAddr.get(String(bi ? m.token1 : m.token0).toLowerCase()) || null, t0f = m.token0FiatPrice, t1f = m.token1FiatPrice, cs = m.classificationSummary || {}, an = m.analytics24h || {};
-    const mk = m.markoutByWindow && m.markoutByWindow['7d'] && m.markoutByWindow['7d'].byHorizon && m.markoutByWindow['7d'].byHorizon['5m'];
+    const mkApr = w => { const x = m.markoutByWindow && m.markoutByWindow[w] && m.markoutByWindow[w].byHorizon && m.markoutByWindow[w].byHorizon['5m']; return x && x.aprBps != null ? x.aprBps : null; };
     const pd = m.priceProviderDetails || {};
     const status = q.error ? 'unknown' : (q.priceProviderStatus || 'unknown');
     const bid = q.bidAdj != null ? q2n(q.bidAdj) : NaN, ask = q.askAdj != null && q.askAdj !== MAXU ? q2n(q.askAdj) : NaN;
@@ -373,7 +473,12 @@ async function build(chain, opt = {}) {
       if (!bi && t1f) { buy = ask * t1f; sell = bid * t1f; }
       else if (bi && t0f) { buy = t0f / bid; sell = t0f / ask; }
     }
-    const usd = buy != null ? (buy + sell) / 2 : null, mult = multOf(k);
+    const chk = STOCKS[chain] ? stockCache.get(stockId(chain, m)) || null : null, code = STOCKS[chain] ? (cs.reasonCodes || []).find(r => STOCK_CODES.includes(r)) : null;
+    const oracle = code ? { st: 'missing', why: 'Metric reports ' + code } : chk && chk.st !== 'none' ? { st: chk.st, why: chk.why } : null; // Metric's own verdict wins
+    const chainMult = chk ? (bi ? chk.m1 : chk.m0) : null, rhSym = rhSymFor(k);
+    // multiplier order: your MULTIPLIERS, then Robinhood's API, then the token's own uiMultiplier()
+    const multSrc = +MULTIPLIERS[k] ? 'manual' : rhSym && rh.bySym.get(rhSym) ? 'robinhood' : chainMult > 0 ? 'onchain' : null;
+    const usd = buy != null ? (buy + sell) / 2 : null, mult = multSrc === 'onchain' ? chainMult : multOf(k);
     let prem = null, edge = null, rr = null;
     if (ref) {
       const age = now / 1000 - ref.ts;
@@ -385,17 +490,17 @@ async function build(chain, opt = {}) {
       }
     }
     out.push({
-      a: p.a, pair: m.pair, sym: p.sym, kind: GOLD.has(k) ? 'commodity' : CRYPTO[k] ? 'crypto' : !ref ? 'unknown' : (ref.it === 'ETF' || ETFS.has(String(ref.tk).toUpperCase())) ? 'etf' : 'stock', issuer: rhA ? 'Robinhood' : issuerOf(p.sym), bi, halt: !!(ref && ref.halt),
+      a: p.a, pair: m.pair, sym: p.sym, kind: GOLD.has(k) ? 'commodity' : CRYPTO[k] ? 'crypto' : !ref ? 'unknown' : (ref.it === 'ETF' || ETFS.has(String(ref.tk).toUpperCase())) ? 'etf' : 'stock', issuer: rhA ? 'Robinhood' : String(chain) === '56' && chainMult ? 'bStocks' : issuerOf(p.sym), bi, halt: !!(ref && ref.halt),
       corp: (() => { if (!rhA) return null; const c = rh.corp.get(rhA.sym); if (c) return c; return rhA.pending ? { desc: 'multiplier changes to ' + rhA.pending, date: rhA.pendingAt ? Date.parse(rhA.pendingAt) : null } : null; })(),
       logoKey: logoKeyOf(p.sym, rr),
       logo: (() => { const pre = bi ? 'token1' : 'token0'; let own = null; for (const f of Object.keys(m)) if (f.startsWith(pre) && /logo|image|icon/i.test(f) && typeof m[f] === 'string' && /^https?:\/\//.test(m[f])) { own = m[f]; break; }
         if (rhA || /robinhood/i.test(own || '')) return null; // that image is Robinhood branding, not the company's logo
         const t = logoKeyOf(p.sym, rr); if (own && t) ownLogos.set(t, own);
         return own; })(),
-      company: (rhA && rhA.name) || cleanName(ref && ref.name) || COMPANY[String(ref ? ref.tk : '').toUpperCase()] || COMPANY[k.replace(/(ON|\.R|\.D|\.S|X)$/, '')] || COMPANY[k] || null,
+      company: (rhA && rhA.name) || cleanName(ref && ref.name) || COMPANY[String(ref ? ref.tk : '').toUpperCase()] || COMPANY[k.replace(/(ON|\.R|\.D|\.S|X)$/, '')] || (bstocks.has(k) ? COMPANY[k.slice(0, -1)] : null) || COMPANY[k] || null,
       tier: cs.tierQualification || 'unclassified', reasons: cs.reasonCodes || [],
-      tvl: m.tvlFiat ?? an.tvlFiat ?? null, vol24: an.volumeFiat ?? null, fees24: an.feesFiat ?? null, apr24: an.aprBps ?? null, apr7: m.aprBps7d ?? null,
-      pnl7: m.tradingPnlAprBps7d ?? null, mk5: mk ? mk.aprBps ?? null : null,
+      tvl: m.tvlFiat ?? an.tvlFiat ?? null, vol24: an.volumeFiat ?? null, swaps24: an.swapTxCount ?? null, apr24: mkApr('24h'), apr7: mkApr('7d'),
+      oracle, multSrc,
       curator: m.adminUsername || null, verified: !!m.verifiedAdmin, cfee: m.spreadAdminFeeE6 != null ? m.spreadAdminFeeE6 / 1e4 : null,
       locked: !!m.lockedPricing, paused: !!m.pauseLevel, provider: pd.providerType || null, maxStale: pd.maxRefStaleness ?? pd.maxTimeDelta ?? null,
       status, quoteTs: q.serverTs || null, oneSided, buy, sell, usd, spread: usd ? (buy - sell) / usd * 1e4 : null,
@@ -469,6 +574,7 @@ async function runChain(chain, st, write) {
     if (s.tier && s.tier !== p.tier) add('TIER', `Tier changed from ${s.tier} to ${p.tier}`);
     s.status = p.status; s.tier = p.tier;
     if (p.oneSided) add('ONE_SIDED', 'Only one side of the book is quoting');
+    if (p.oracle && p.oracle.st === 'missing') add('ORACLE', 'Stock pool without a working Multiplier Oracle: ' + p.oracle.why, 864e5);
     if (p.usd == null) continue;
     const tk = track(s, now, p.ref.price * p.mult, p.usd), live = p.ref.live, thr = live ? THR : THR * 3;
     if (Math.abs(p.edge) > thr) add('DEVIATION', `Pool is ${sg(p.edge)} bps outside the market price after spread (limit ${thr.toFixed(0)}${live ? '' : ', market closed'})`);
@@ -619,6 +725,21 @@ async function apiSnapshot(req, res, u) {
     send(res, 200, { chains, ...snap }, { 'Cache-Control': 'no-cache' });
   } catch (e) { send(res, e.status === 404 ? 404 : 502, { error: e.status === 404 ? 'Unknown chain ' + want : e.message }); }
 }
+/* GET /api/pnl?chain=<id>&pool=<address> : trading P&L APR 7d, from Metric's pool analytics */
+const pnlCache = new Map();
+async function apiPnl(res, u) {
+  const chain = u.searchParams.get('chain') || '', pool = u.searchParams.get('pool') || '';
+  if (!/^[0-9]{1,12}$/.test(chain) || !ADDR.test(pool)) return send(res, 400, { error: 'Invalid request' });
+  const k = chain + ':' + pool.toLowerCase(), c = pnlCache.get(k);
+  if (c && Date.now() - c.t < 3e5) return send(res, 200, { tradingPnlAprBps: c.v });
+  try {
+    const j = await getJSON(`${API}/public/v1/evm/${chain}/${pool}/analytics?period=7d`, {}, 1);
+    const s = j.summary || (j.data && j.data.summary) || {}, v = s.tradingPnlAprBps ?? null;
+    if (pnlCache.size >= 2000) pnlCache.delete(pnlCache.keys().next().value);
+    pnlCache.set(k, { t: Date.now(), v });
+    send(res, 200, { tradingPnlAprBps: v });
+  } catch (e) { send(res, 502, { error: e.message }); }
+}
 /* POST /api/route { chain, pool, tokenIn, tokenOut, amountIn }: Metric's "Find best route" limited to one pool (exact fill) */
 const ADDR = /^0x[0-9a-fA-F]{40}$/;
 async function apiRoute(req, res) {
@@ -642,6 +763,7 @@ http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
   if (req.method === 'OPTIONS') return send(res, 204, {});
   if (u.pathname === '/api/snapshot') return apiSnapshot(req, res, u);
+  if (u.pathname === '/api/pnl') return apiPnl(res, u);
   if (u.pathname === '/api/route' && req.method === 'POST') return apiRoute(req, res);
   if (u.pathname.startsWith('/api/logo/')) return apiLogo(res, u.pathname.slice(10).toUpperCase());
   if (u.pathname === '/api/logo-check') return apiLogoCheck(res, u);
