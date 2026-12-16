@@ -8,7 +8,7 @@
  * WHAT IT DOES
  *  - Reads Metric's public API for every chain and compares each tokenized stock, ETF and gold pool with the real market price
  *    (Yahoo Finance for stocks, Binance for crypto, Finnhub as an optional backup).
- *  - Keeps all chains hot in memory (refreshed every 10 s) so the page opens instantly.
+ *  - Keeps all chains hot in memory (refreshed one by one, about once a minute) so the page opens instantly.
  *  - If FIREBASE_SERVICE_ACCOUNT is set, it also records history and alerts to Firestore, around the clock.
  *
  * SET UP FIREBASE (optional, for history)
@@ -31,8 +31,9 @@
  *
  * ENVIRONMENT (all optional)
  *  PORT 3000 | CHAINS e.g. "1,56,46630" (default: all) | ALERT_BPS 50 | MAX_POOLS 30 (recorded per chain)
- *  WRITE_SEC 600 (Firestore write interval) | RETENTION_DAYS 30 | FINNHUB_KEY (backup stock prices)
+ *  WRITE_SEC 1800 (Firestore write interval) | POLL_SEC 60 (alert check interval) | FS_GZIP=0 (upload uncompressed) | RETENTION_DAYS 30 | FINNHUB_KEY (backup stock prices)
  *  COLLECT=0 (never write to Firestore) | WARM=0 (no background refresh) | MIN_TVL 100
+ *  REQ_GAP_MS 400 (gap between requests to one host; raise it if you still see 429) | REF_TTL_MS 60000 | WARM_MS 60000 | IDLE_MS 300000 (stop refreshing this long after the last visitor)
  *  INCLUDE_CRYPTO=1 also lists crypto pools such as WETH or WBTC (by default only real-world assets are listed)
  *  RPC_56, RPC_4663  your own RPC URL for the tokenized stock oracle check | STOCK_CHECK=0 turns it off
  *  Free Firestore allows 20,000 writes per day. Writes per day = chains x MAX_POOLS x (86400 / WRITE_SEC).
@@ -55,8 +56,9 @@ const YAHOO = ENV.YAHOO_BASE ? [ENV.YAHOO_BASE] : ['https://query1.finance.yahoo
 const BINANCE = ENV.BINANCE_BASE ? [ENV.BINANCE_BASE] : ['https://data-api.binance.vision', 'https://api.binance.com'];
 const FINNHUB = ENV.FINNHUB_BASE || 'https://finnhub.io';
 const MIN_TVL = +(ENV.MIN_TVL ?? 100), MAX_SNAP = +ENV.SNAPSHOT_POOLS || 300;
-const TTL = +ENV.SNAPSHOT_TTL_MS || 10000, STALE_MAX = +ENV.SNAPSHOT_STALE_MS || 120000;
-const MAX_POOLS = +ENV.MAX_POOLS || 30, THR = +ENV.ALERT_BPS || 50, WRITE = +ENV.WRITE_SEC || 600, POLL = +ENV.POLL_SEC || 15, RET_DAYS = +ENV.RETENTION_DAYS || 30;
+const TTL = +ENV.SNAPSHOT_TTL_MS || 60000, STALE_MAX = +ENV.SNAPSHOT_STALE_MS || 120000;
+const GAP = +ENV.REQ_GAP_MS || 400, REF_TTL = +ENV.REF_TTL_MS || 60000; // minimum gap between two requests to one host; how long a market price is reused
+const MAX_POOLS = +ENV.MAX_POOLS || 30, THR = +ENV.ALERT_BPS || 50, WRITE = +ENV.WRITE_SEC || 1800, POLL = +ENV.POLL_SEC || 60, RET_DAYS = +ENV.RETENTION_DAYS || 30;
 const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; rwa-reality-check)' };
 
 const STABLE = new Set(['USDC', 'USDT', 'DAI', 'USDS', 'USDE', 'PYUSD', 'USD1', 'FDUSD', 'USDC.E', 'USDBC', 'BUSD', 'TUSD', 'FRAX', 'LUSD', 'USDG', 'RLUSD', 'USDT0']);
@@ -76,11 +78,24 @@ const med = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x
 const sd = a => { if (a.length < 2) return 0; const m = a.reduce((x, y) => x + y) / a.length; return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length); };
 const sg = n => (n > 0 ? '+' : '') + n.toFixed(1);
 
+/* One queue per host: requests leave one at a time, at least `gap` ms apart. penalize() pauses a host that answered 429. */
+const lanes = new Map();
+const laneOf = url => { const h = new URL(url).host; let l = lanes.get(h); if (!l) lanes.set(h, l = { next: 0, q: Promise.resolve() }); return l; };
+function throttle(url, gap = GAP) {
+  const l = laneOf(url);
+  return l.q = l.q.then(async () => { let w; while ((w = l.next - Date.now()) > 0) await sleep(w); l.next = Date.now() + gap; });
+}
+function penalize(url, r) {
+  const after = +r.headers.get('retry-after'), ms = Math.min(after > 0 ? after * 1000 : 15000, 120000), l = laneOf(url);
+  l.next = Math.max(l.next, Date.now() + ms);
+}
 async function getJSON(url, opt = {}, tries = 2) {
   let err;
   for (let i = 0; i < tries; i++) {
     try {
+      await throttle(url);
       const r = await fetch(url, { ...opt, headers: { ...UA, ...(opt.headers || {}) }, signal: AbortSignal.timeout(+ENV.HTTP_TIMEOUT_MS || 12000) });
+      if (r.status === 429) penalize(url, r);
       if (r.status === 429 || r.status >= 500) { err = new Error(`${url.split('?')[0]} -> ${r.status}`); err.status = r.status; await sleep(500 * (i + 1)); continue; }
       if (!r.ok) { const e = new Error(`${url.split('?')[0]} -> ${r.status}`); e.status = r.status; e.body = await r.text().catch(() => ''); throw e; }
       return await r.json();
@@ -236,12 +251,13 @@ function rhCorp() { // hourly: actions in progress, or dated within the last day
 const rhSymFor = k => rh.alias.get(k) || (rh.bySym.has(k) ? k : null);
 const FETCHERS = { y: yahoo, f: finnhub, b: binance, r: robinhood };
 const refCache = new Map(), known = new Map(), fails = new Map();
+const lastGood = new Map(); // src:id -> last price received, used while a new one is still queued
 function cachedRef(src, id) {
   const k = src + ':' + id, c = refCache.get(k);
-  if (c && Date.now() - c.t < 12000) return c.p;
-  const e = { t: Date.now(), p: FETCHERS[src](id), v: null };
+  if (c && (c.pending || Date.now() - c.t < REF_TTL)) return c.p; // never queue the same request twice
+  const e = { t: Date.now(), p: FETCHERS[src](id), pending: true };
   refCache.set(k, e);
-  e.p.then(v => { e.v = v; }, () => { if (refCache.get(k) === e) refCache.delete(k); });
+  e.p.then(v => { e.pending = false; e.t = Date.now(); lastGood.set(k, { t: e.t, v }); }, () => { if (refCache.get(k) === e) refCache.delete(k); });
   return e.p;
 }
 const bstocks = new Set(); // symbols confirmed on-chain as Binance bStocks (NVDAB is NVDA)
@@ -256,14 +272,16 @@ const multOf = k => { if (+MULTIPLIERS[k]) return +MULTIPLIERS[k]; const s = rhS
 async function getRef(sym, baseFiat, deadline) {
   const k = sym.toUpperCase(), now = Date.now();
   const t = known.get(k);
-  if (t) { try { return await cachedRef(t.src, t.id); } catch (e) { return null; } }
+  if (t) { try { return await cachedRef(t.src, t.id); } catch (e) { return peekRef(sym); } }
   if ((fails.get(k) || 0) > now || now > deadline) return null;
   const forced = TICKERS[k], crypto_ = !forced && CRYPTO[k], cand = candidates(k);
   const rounds = forced ? [String(forced).startsWith('binance:') ? [['b', String(forced).slice(8)]] : [['y', forced], ['f', forced]]]
     : crypto_ ? [[['b', CRYPTO[k]]]]
     : [...(rhSymFor(k) ? [[['r', rhSymFor(k)]]] : []), cand.map(id => ['y', id]), cand.map(id => ['f', id])];
+  let limited = false;
   for (const round of rounds) {
     const res = await Promise.allSettled(round.map(([src, id]) => cachedRef(src, id)));
+    if (res.some(x => x.status === 'rejected' && x.reason && x.reason.status === 429)) limited = true;
     for (let i = 0; i < round.length; i++) {
       const r = res[i].status === 'fulfilled' ? res[i].value : null;
       if (!r || !(r.price > 0)) continue;
@@ -272,17 +290,17 @@ async function getRef(sym, baseFiat, deadline) {
       return r;
     }
   }
-  fails.set(k, now + 6e5);
+  if (!limited) fails.set(k, now + 6e5); // a rate limit does not mean the ticker is wrong
   return null;
 }
 function peekRef(sym) { // already-resolved price, never waits on the network
   const t = known.get(sym.toUpperCase()); if (!t) return null;
-  const c = refCache.get(t.src + ':' + t.id);
-  return c && c.v && Date.now() - c.t < 60000 ? c.v : null;
+  const c = lastGood.get(t.src + ':' + t.id);
+  return c && Date.now() - c.t < 300000 ? c.v : null;
 }
-async function resolveRefs(symInfo, deadline) {
-  const syms = [...symInfo.keys()].slice(0, 80), refs = {}; let n = 0;
-  await Promise.all(Array.from({ length: 16 }, async () => { while (n < syms.length) { const s = syms[n++]; refs[s] = await getRef(s, symInfo.get(s).fiat, deadline); } }));
+async function resolveRefs(symInfo, deadline, refs = {}) {
+  const syms = [...symInfo.keys()].slice(0, 80); let n = 0;
+  await Promise.all(Array.from({ length: 3 }, async () => { while (n < syms.length) { const s = syms[n++]; refs[s] = await getRef(s, symInfo.get(s).fiat, deadline); } }));
   return refs;
 }
 
@@ -422,15 +440,20 @@ function snapshot(chain, opt = {}) {
   }
   return refresh(chain, !!opt.fast && !(c && c.full));
 }
-function warm() { // keeps every chain hot in memory
-  const tick = async () => {
-    try { const chains = await getChains(); await Promise.all(chains.map(c => refresh(c.id, false).catch(e => console.error('warm', c.id, e.message)))); }
-    catch (e) { console.error('warm', e.message); }
-  };
-  tick(); return setInterval(tick, +ENV.WARM_MS || 10000);
+let lastVisit = 0; // last time a browser asked for data
+const IDLE = +ENV.IDLE_MS || 300000;
+function warm() { // refreshes the chains only while someone is using the site, so an idle server sends nothing
+  (async () => {
+    for (;;) {
+      if (Date.now() - lastVisit > IDLE) { await sleep(5000); continue; }
+      try { for (const c of await getChains()) { await refresh(c.id, false).catch(e => console.error('warm', c.id, e.message)); await sleep(2000); } }
+      catch (e) { console.error('warm', e.message); }
+      await sleep(+ENV.WARM_MS || 60000);
+    }
+  })();
 }
 async function build(chain, opt = {}) {
-  const t0 = Date.now(), deadline = t0 + (+ENV.REF_BUDGET_MS || 8000);
+  const t0 = Date.now(), budget = +ENV.REF_BUDGET_MS || 15000, deadline = t0 + budget;
   const meta = await metaAll(chain);
   if (opt.fast && rh.bySym.size) rhAssets(); else await rhAssets(); // the very first call waits, otherwise pools are priced before Robinhood tokens are known
   rhCorp();
@@ -455,7 +478,13 @@ async function build(chain, opt = {}) {
         if (partial) resolveRefs(symInfo, deadline).catch(() => {}); // keep resolving for the next request
         return r;
       })
-    : resolveRefs(symInfo, deadline);
+    : (async () => { // wait at most `budget`, the rest keeps resolving in the background
+        const got = {};
+        await Promise.race([resolveRefs(symInfo, deadline, got), sleep(budget)]);
+        const r = {};
+        for (const k of symInfo.keys()) { const v = got[k] || peekRef(k); if (v) r[k] = v; else if (got[k] === undefined) partial = true; }
+        return r;
+      })();
   const [quotes, refs] = await Promise.all([quotesP, refsP]);
 
   const now = Date.now(), out = [];
@@ -530,10 +559,13 @@ async function token() {
   tok = { v: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 };
   return tok.v;
 }
+let gzipWrites = ENV.FS_GZIP !== '0'; // compressed uploads use far less outbound bandwidth
 async function fsCall(method, url, body) {
   for (let i = 0; i < 2; i++) {
-    const r = await fetch(url, { method, headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) });
+    const raw = body ? JSON.stringify(body) : undefined, zip = gzipWrites && raw && raw.length > 1024;
+    const r = await fetch(url, { method, headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json', ...(zip ? { 'Content-Encoding': 'gzip' } : {}) }, body: zip ? zlib.gzipSync(raw) : raw, signal: AbortSignal.timeout(20000) });
     if (r.status === 429 || r.status >= 500) { await sleep(800 * (i + 1)); continue; }
+    if (zip && (r.status === 400 || r.status === 415)) { gzipWrites = false; i--; continue; } // send it uncompressed instead
     if (r.status === 404) return null;
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error('Firestore ' + r.status + ': ' + ((j.error && j.error.message) || ''));
@@ -560,7 +592,7 @@ async function fsOldTicks(poolDoc, cut) {
 /* ================= background collector ================= */
 async function runChain(chain, st, write) {
   const now = Date.now(), sp = st.pools || (st.pools = {});
-  const snap = await snapshot(chain);
+  const snap = await snapshot(chain, { fresh: true }); // alerts and history must never use cached data
   const tracked = snap.pools.filter(p => p.ref && !p.mismatch).slice(0, MAX_POOLS); // already sorted by TVL
   const ticks = [], alerts = [];
   for (const p of snap.pools.filter(x => x.mismatch && x.ref)) {
@@ -614,13 +646,16 @@ async function collect() {
   const states = {};
   for (const c of chains) { try { states[c] = (await fsGet('collector/' + c)) || { pools: {} }; } catch (e) { console.error('collector state:', e.message); states[c] = { pools: {} }; } }
   try { const rm = await fsGet('collector/refmap'); if (rm) { (rm.known || []).forEach(x => known.set(x.k, { src: x.src, id: x.id })); (rm.fails || []).forEach(x => fails.set(x.k, x.u)); } } catch (e) { /* optional */ }
-  let last = 0;
+  let last = 0, beat = 0;
   for (;;) {
     const w = Date.now() - last >= WRITE * 1000;
     for (const c of chains) { try { await runChain(c, states[c], w); } catch (e) { console.error(`[${c}] collector:`, e.message); } }
     if (w) {
-      try { await fsCommit([wSet('collector/refmap', { known: [...known].map(([k, v]) => ({ k, src: v.src, id: v.id })), fails: [...fails].filter(([, u]) => u > Date.now()).map(([k, u]) => ({ k, u })) }), wSet('collector/heartbeat', { t: Date.now(), chains })]); last = Date.now(); }
+      try { await fsCommit([wSet('collector/refmap', { known: [...known].map(([k, v]) => ({ k, src: v.src, id: v.id })), fails: [...fails].filter(([, u]) => u > Date.now()).map(([k, u]) => ({ k, u })) })]); last = Date.now(); }
       catch (e) { console.error('collector:', e.message); last = Date.now() - WRITE * 1000 + 30000; }
+    }
+    if (Date.now() - beat >= 6e5) { // "collector is alive" mark, still every 10 minutes
+      try { await fsCommit([wSet('collector/heartbeat', { t: Date.now(), chains })]); beat = Date.now(); } catch (e) { console.error('heartbeat:', e.message); }
     }
     await sleep(POLL * 1000);
   }
@@ -647,7 +682,9 @@ function imageType(b) { // trust the bytes, not the header: many hosts answer 20
 }
 async function fetchImage(url) {
   try {
+    await throttle(url, 150);
     const r = await fetch(url, { headers: { ...UA, Accept: 'image/*' }, signal: AbortSignal.timeout(+ENV.LOGO_TIMEOUT_MS || 6000) });
+    if (r.status === 429) penalize(url, r);
     if (!r.ok) return { retry: r.status === 429 || r.status >= 500 };
     const body = Buffer.from(await r.arrayBuffer()), type = imageType(body);
     return type ? { body, type, from: new URL(url).host } : { retry: false };
@@ -657,9 +694,8 @@ async function findLogo(t) {
   const names = [...new Set([t, t.replace(/\./g, '-')])];
   // Stock company logos come first. Robinhood's token artwork is never used; Metric's own image is only the last resort.
   const urls = [...names.flatMap(n => LOGO_BASES.map(b => b.replace('{t}', encodeURIComponent(n)))), ownLogos.get(t)].filter(Boolean);
-  const tries = urls.map(fetchImage); // all at once, then take the best one in priority order
   let retry = false;
-  for (const p of tries) { const r = await p; if (r.body) return r; retry = retry || r.retry; }
+  for (const u of urls) { const r = await fetchImage(u); if (r.body) return r; retry = retry || r.retry; } // one source at a time
   return { retry };
 }
 function getLogo(t) {
@@ -677,7 +713,7 @@ async function apiLogo(res, t) {
   if (!TICKER_RE.test(t)) { res.statusCode = 400; return res.end('Invalid ticker'); }
   const r = await getLogo(t);
   if (!r.body) { res.statusCode = 404; res.setHeader('Cache-Control', 'no-store'); return res.end('No logo'); }
-  res.setHeader('Content-Type', r.type); res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader('Content-Type', r.type); res.setHeader('Cache-Control', 'public, max-age=2592000');
   res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox");
   res.setHeader('X-Logo-Source', r.from);
   res.end(r.body);
@@ -690,7 +726,7 @@ async function apiLogoCheck(res, u) {
     const snap = await snapshot(want || defaultChain(await getChains()));
     const list = [...new Set(snap.pools.filter(p => p.kind !== 'commodity').map(p => p.logoKey).filter(Boolean))];
     const found = {}, missing = []; let n = 0;
-    await Promise.all(Array.from({ length: 8 }, async () => { while (n < list.length) { const t = list[n++], r = await getLogo(t); if (r.body) found[t] = r.from; else missing.push(t + (r.retry ? ' (network error, will retry)' : ' (no source has it)')); } }));
+    await Promise.all(Array.from({ length: 2 }, async () => { while (n < list.length) { const t = list[n++], r = await getLogo(t); if (r.body) found[t] = r.from; else missing.push(t + (r.retry ? ' (network error, will retry)' : ' (no source has it)')); } }));
     send(res, 200, { chain: snap.chain, total: list.length, ok: Object.keys(found).length, missing: missing.sort(), found });
   } catch (e) { send(res, 502, { error: e.message }); }
 }
@@ -702,12 +738,19 @@ function logoKeyOf(sym, ref) {
 }
 
 /* ================= web server ================= */
+const etagOf = b => '"' + crypto.createHash('sha1').update(b).digest('base64url') + '"';
+function unchanged(res, body) { // the browser already has this exact content: answer 304 with no body
+  const tag = etagOf(body); res.setHeader('ETag', 'W/' + tag);
+  if (!String((res.req && res.req.headers['if-none-match']) || '').includes(tag)) return false;
+  res.statusCode = 304; res.end(); return true;
+}
 function send(res, code, obj, headers = {}) {
   const body = JSON.stringify(obj, (k, v) => (typeof v === 'number' && !Number.isInteger(v) ? +v.toPrecision(8) : v));
   res.statusCode = code;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Access-Control-Allow-Origin', '*');
   for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+  if (code === 200 && res.req && res.req.method === 'GET' && unchanged(res, body)) return;
   const ae = (res.req && res.req.headers['accept-encoding']) || '';
   if (body.length > 1024 && /\bgzip\b/.test(ae)) { const z = zlib.gzipSync(body); res.setHeader('Content-Encoding', 'gzip'); res.setHeader('Vary', 'Accept-Encoding'); res.setHeader('Content-Length', z.length); return res.end(z); }
   res.end(body);
@@ -717,12 +760,13 @@ async function readBody(req) { const chunks = []; let n = 0; for await (const c 
 /* GET /api/snapshot?chain=<id>[&mode=fast] */
 async function apiSnapshot(req, res, u) {
   const want = u.searchParams.get('chain'), fast = u.searchParams.get('mode') === 'fast';
+  lastVisit = Date.now();
   try {
     if (want && !/^[0-9]{1,12}$/.test(want)) return send(res, 400, { error: 'Invalid chain' });
     let chains, snap;
     if (want) [chains, snap] = await Promise.all([getChains(), snapshot(want, { fast })]);
     else { chains = await getChains(); snap = await snapshot(defaultChain(chains), { fast }); }
-    send(res, 200, { chains, ...snap }, { 'Cache-Control': 'no-cache' });
+    send(res, 200, { chains, ...snap }, { 'Cache-Control': snap.partial ? 'no-cache' : 'private, max-age=30' });
   } catch (e) { send(res, e.status === 404 ? 404 : 502, { error: e.status === 404 ? 'Unknown chain ' + want : e.message }); }
 }
 /* GET /api/pnl?chain=<id>&pool=<address> : trading P&L APR 7d, from Metric's pool analytics */
@@ -756,6 +800,7 @@ let page = null;
 function servePage(req, res) {
   if (!page || ENV.NODE_ENV !== 'production') { try { const raw = fs.readFileSync(path.join(HERE, 'index.html')); page = { raw, gz: zlib.gzipSync(raw) }; } catch (e) { res.statusCode = 500; return res.end('index.html is missing next to server.js'); } }
   res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.setHeader('Cache-Control', 'no-cache');
+  if (unchanged(res, page.raw)) return;
   if (/\bgzip\b/.test(req.headers['accept-encoding'] || '')) { res.setHeader('Content-Encoding', 'gzip'); res.setHeader('Vary', 'Accept-Encoding'); return res.end(page.gz); }
   res.end(page.raw);
 }
