@@ -763,8 +763,10 @@ function servePage(req, res) {
   if (/\bgzip\b/.test(req.headers['accept-encoding'] || '')) { res.setHeader('Content-Encoding', 'gzip'); res.setHeader('Vary', 'Accept-Encoding'); return res.end(page.gz); }
   res.end(page.raw);
 }
-http.createServer((req, res) => {
-  const u = new URL(req.url, 'http://x');
+function handleRequest(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*'); // on every response, so the browser can always read it
+  let u;
+  try { u = new URL(req.url, 'http://x'); } catch (e) { res.statusCode = 400; return res.end('Bad request'); } // e.g. "//" from scanners
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' }); return res.end(); }
   if (u.pathname === '/api/snapshot') return apiSnapshot(req, res, u);
   if (u.pathname === '/api/pnl') return apiPnl(res, u);
@@ -774,6 +776,11 @@ http.createServer((req, res) => {
   if (u.pathname === '/healthz') return send(res, 200, { ok: true, chains: [...cache.keys()], collector: !!SA });
   if (u.pathname === '/' || u.pathname === '/index.html') return servePage(req, res);
   res.statusCode = 404; res.end('Not found');
+}
+process.on('unhandledRejection', e => console.error('unhandled:', (e && e.stack) || e));
+http.createServer((req, res) => {
+  const fail = e => { console.error('request', req.url, (e && e.stack) || e); if (!res.headersSent) res.statusCode = 500; res.end(); };
+  try { Promise.resolve(handleRequest(req, res)).catch(fail); } catch (e) { fail(e); }
 }).listen(+ENV.PORT || 3000, () => {
   console.log('RWA Reality Check on http://localhost:' + (+ENV.PORT || 3000));
   getChains().catch(() => {});
