@@ -8,7 +8,7 @@
  * WHAT IT DOES
  *  - Reads Metric's public API for every chain and compares each tokenized stock, ETF and gold pool with the real market price
  *    (Yahoo Finance for stocks, Binance for crypto, Finnhub as an optional backup).
- *  - Keeps all chains hot in memory (refreshed every 10 s) so the page opens instantly.
+ *  - Keeps the chains being viewed hot in memory (refreshed every 30 s); does not warm anything when nobody is visiting.
  *  - If FIREBASE_SERVICE_ACCOUNT is set, it also records history and alerts to Firestore, around the clock.
  *
  * SET UP FIREBASE (optional, for history)
@@ -55,8 +55,8 @@ const YAHOO = ENV.YAHOO_BASE ? [ENV.YAHOO_BASE] : ['https://query1.finance.yahoo
 const BINANCE = ENV.BINANCE_BASE ? [ENV.BINANCE_BASE] : ['https://data-api.binance.vision', 'https://api.binance.com'];
 const FINNHUB = ENV.FINNHUB_BASE || 'https://finnhub.io';
 const MIN_TVL = +(ENV.MIN_TVL ?? 100), MAX_SNAP = +ENV.SNAPSHOT_POOLS || 300;
-const TTL = +ENV.SNAPSHOT_TTL_MS || 10000, STALE_MAX = +ENV.SNAPSHOT_STALE_MS || 120000;
-const MAX_POOLS = +ENV.MAX_POOLS || 30, THR = +ENV.ALERT_BPS || 50, WRITE = +ENV.WRITE_SEC || 600, POLL = +ENV.POLL_SEC || 15, RET_DAYS = +ENV.RETENTION_DAYS || 30;
+const TTL = +ENV.SNAPSHOT_TTL_MS || 25000, STALE_MAX = +ENV.SNAPSHOT_STALE_MS || 120000;
+const MAX_POOLS = +ENV.MAX_POOLS || 30, THR = +ENV.ALERT_BPS || 50, WRITE = +ENV.WRITE_SEC || 600, POLL = +ENV.POLL_SEC || 120, RET_DAYS = +ENV.RETENTION_DAYS || 30;
 const UA = { 'User-Agent': 'Mozilla/5.0 (compatible; rwa-reality-check)' };
 
 const STABLE = new Set(['USDC', 'USDT', 'DAI', 'USDS', 'USDE', 'PYUSD', 'USD1', 'FDUSD', 'USDC.E', 'USDBC', 'BUSD', 'TUSD', 'FRAX', 'LUSD', 'USDG', 'RLUSD', 'USDT0']);
@@ -422,12 +422,13 @@ function snapshot(chain, opt = {}) {
   }
   return refresh(chain, !!opt.fast && !(c && c.full));
 }
-function warm() { // keeps every chain hot in memory
+const seen = new Map(), IDLE = +ENV.WARM_IDLE_MS || 120000; // chain -> last time a visitor asked for it
+function warm() { // keeps hot only the chains someone is looking at (saves outbound bandwidth)
   const tick = async () => {
-    try { const chains = await getChains(); await Promise.all(chains.map(c => refresh(c.id, false).catch(e => console.error('warm', c.id, e.message)))); }
-    catch (e) { console.error('warm', e.message); }
+    const active = [...seen].filter(([, t]) => Date.now() - t < IDLE).map(([id]) => id);
+    await Promise.all(active.map(id => refresh(id, false).catch(e => console.error('warm', id, e.message))));
   };
-  tick(); return setInterval(tick, +ENV.WARM_MS || 10000);
+  return setInterval(tick, +ENV.WARM_MS || 30000);
 }
 async function build(chain, opt = {}) {
   const t0 = Date.now(), deadline = t0 + (+ENV.REF_BUDGET_MS || 8000);
@@ -726,7 +727,8 @@ async function apiSnapshot(req, res, u) {
     let chains, snap;
     if (want) [chains, snap] = await Promise.all([getChains(), snapshot(want, { fast })]);
     else { chains = await getChains(); snap = await snapshot(defaultChain(chains), { fast }); }
-    send(res, 200, { chains, ...snap }, { 'Cache-Control': 'no-cache' });
+    seen.set(String(snap.chain), Date.now());
+    send(res, 200, { chains, ...snap }, { 'Cache-Control': 'public, max-age=0, s-maxage=25, stale-while-revalidate=60' }); // a CDN can share one answer between visitors
   } catch (e) { send(res, e.status === 404 ? 404 : 502, { error: e.status === 404 ? 'Unknown chain ' + want : e.message }); }
 }
 /* GET /api/pnl?chain=<id>&pool=<address> : trading P&L APR 7d, from Metric's pool analytics */
