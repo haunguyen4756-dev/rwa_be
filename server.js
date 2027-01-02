@@ -532,15 +532,16 @@ async function token() {
   return tok.v;
 }
 async function fsCall(method, url, body) {
+  let why = '';
   for (let i = 0; i < 2; i++) {
     const r = await fetch(url, { method, headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) });
-    if (r.status === 429 || r.status >= 500) { await sleep(800 * (i + 1)); continue; }
+    if (r.status === 429 || r.status >= 500) { why = r.status + ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200); await sleep(800 * (i + 1)); continue; }
     if (r.status === 404) return null;
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error('Firestore ' + r.status + ': ' + ((j.error && j.error.message) || ''));
     return j;
   }
-  throw new Error('Firestore unavailable');
+  throw new Error('Firestore unavailable: ' + why);
 }
 const enc = v => v === null || v === undefined ? { nullValue: null } : typeof v === 'boolean' ? { booleanValue: v }
   : typeof v === 'number' ? (Number.isInteger(v) ? { integerValue: String(v) } : Number.isFinite(v) ? { doubleValue: v } : { nullValue: null })
@@ -559,6 +560,16 @@ async function fsOldTicks(poolDoc, cut) {
 }
 
 /* ================= background collector ================= */
+// Keeps well inside the free Firestore quota (20,000 writes a day, reset at midnight Pacific time).
+const ALERT_CD = (+ENV.ALERT_COOLDOWN_SEC || 3600) * 1000, ALERT_DAILY = +ENV.ALERT_DAILY || 3000;
+const alertUse = { day: '', n: 0 };
+const health = { lastTick: null, lastError: null, lastErrorAt: null, writeEverySec: null };
+const failed = (what, e) => { health.lastError = what + ': ' + e.message; health.lastErrorAt = Date.now(); console.error(what, e.message); };
+function alertRoom(n) {
+  const day = new Date().toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles' });
+  if (alertUse.day !== day) { alertUse.day = day; alertUse.n = 0; }
+  const ok = Math.max(0, Math.min(n, ALERT_DAILY - alertUse.n)); alertUse.n += ok; return ok;
+}
 async function runChain(chain, st, write) {
   const now = Date.now(), sp = st.pools || (st.pools = {});
   const snap = await snapshot(chain);
@@ -570,7 +581,7 @@ async function runChain(chain, st, write) {
   }
   for (const p of tracked) {
     const s = sp[p.a] || (sp[p.a] = { h: [], al: {} });
-    const add = (type, msg, cd = 3e5) => { if (now - (s.al[type] || 0) < cd) return; s.al[type] = now; alerts.push({ t: now, pool: p.a, pair: p.pair, type, msg, chain }); };
+    const add = (type, msg, cd = ALERT_CD) => { if (now - (s.al[type] || 0) < cd) return; s.al[type] = now; alerts.push({ t: now, pool: p.a, pair: p.pair, type, msg, chain }); };
     if (p.status !== 'healthy') add('STATUS', s.status && s.status !== p.status ? `Price provider changed from ${s.status} to ${p.status}` : `Price provider is ${p.status}`);
     if (s.tier && s.tier !== p.tier) add('TIER', `Tier changed from ${s.tier} to ${p.tier}`);
     s.status = p.status; s.tier = p.tier;
@@ -588,19 +599,26 @@ async function runChain(chain, st, write) {
     s.h.push(+p.prem.toFixed(1)); if (s.h.length > 60) s.h.shift();
     ticks.push({ nm: !s.mw, id: p.a, pair: p.pair, sym: p.sym, tvl: p.tvl || 0, doc: { t: now, prem: +p.prem.toFixed(2), edge: +p.edge.toFixed(2), ok: p.status === 'healthy' ? 1 : 0, live: live ? 1 : 0, st: Math.round(tk.stale), usd: p.usd, ref: p.ref.price, src: p.ref.src, spread: +(p.spread || 0).toFixed(2), lag: tk.lag } });
   }
-  const w = alerts.map(a => wSet('alerts/' + crypto.randomBytes(10).toString('hex'), a));
+  // Forget pools not followed for a day, so the state document cannot outgrow Firestore's per-document limits.
+  for (const p of [...tracked, ...snap.pools.filter(x => x.mismatch && x.ref)]) if (sp[p.a]) sp[p.a].seen = now;
+  for (const [a, s] of Object.entries(sp)) if (now - (s.seen || 0) > 864e5) delete sp[a];
+  const w = alerts.slice(0, alertRoom(alerts.length)).map(a => wSet('alerts/' + crypto.randomBytes(10).toString('hex'), a));
   if (alerts.length) console.log(`[${chain}] ${alerts.length} alert(s):`, alerts.map(a => a.pair + ' ' + a.type).join(', '));
   if (!write) { await fsCommit(w); return; }
 
   const metaDue = now - (st.metaAt || 0) > 864e5;
   for (const t of ticks) {
     w.push(wSet(`pools/${chain}_${t.id}/ticks/${now}`, t.doc));
-    if (metaDue || t.nm) { sp[t.id].mw = 1; w.push(wMerge(`pools/${chain}_${t.id}`, { pair: t.pair, chain: String(chain), addr: t.id, sym: t.sym, tvl: t.tvl, updated: now })); }
+    if (metaDue || t.nm) { w.push(wMerge(`pools/${chain}_${t.id}`, { pair: t.pair, chain: String(chain), addr: t.id, sym: t.sym, tvl: t.tvl, updated: now })); }
   }
+  await fsCommit(w);
+  // Only marked as done after the commit worked, otherwise a failed write would never be retried.
+  for (const t of ticks) sp[t.id].mw = 1;
   if (metaDue) st.metaAt = now;
   st.t = now; st.tracked = ticks.length;
-  w.push(wSet(`collector/${chain}`, st));
-  await fsCommit(w);
+  if (ticks.length) health.lastTick = now;
+  // Saved on its own: a problem with this document must not block the price history.
+  try { await fsCommit([wSet(`collector/${chain}`, st)]); } catch (e) { failed(`[${chain}] state:`, e); }
   console.log(`[${chain}] wrote ${ticks.length} ticks (${snap.total} pools)`);
   if (now - (st.cleanAt || 0) > 864e5) { // daily retention cleanup
     const cut = now - RET_DAYS * 864e5;
@@ -611,17 +629,19 @@ async function runChain(chain, st, write) {
 async function collect() {
   let chains = (ENV.CHAINS || '').split(',').map(s => s.trim()).filter(Boolean);
   while (!chains.length) { try { chains = (await getChains()).map(c => c.id); } catch (e) { console.error('collector waiting for chains:', e.message); await sleep(15000); } }
-  console.log('Collector on. Chains:', chains.join(', '), '| writes every', WRITE, 's');
+  const every = Math.max(WRITE, Math.ceil(chains.length * MAX_POOLS * 86400 / 14000)); // at most about 14,000 ticks a day
+  health.writeEverySec = every;
+  console.log('Collector on. Chains:', chains.join(', '), '| writes every', every, 's');
   const states = {};
   for (const c of chains) { try { states[c] = (await fsGet('collector/' + c)) || { pools: {} }; } catch (e) { console.error('collector state:', e.message); states[c] = { pools: {} }; } }
   try { const rm = await fsGet('collector/refmap'); if (rm) { (rm.known || []).forEach(x => known.set(x.k, { src: x.src, id: x.id })); (rm.fails || []).forEach(x => fails.set(x.k, x.u)); } } catch (e) { /* optional */ }
   let last = 0;
   for (;;) {
-    const w = Date.now() - last >= WRITE * 1000;
-    for (const c of chains) { try { await runChain(c, states[c], w); } catch (e) { console.error(`[${c}] collector:`, e.message); } }
+    const w = Date.now() - last >= every * 1000;
+    for (const c of chains) { try { await runChain(c, states[c], w); } catch (e) { failed(`[${c}] collector:`, e); } }
     if (w) {
       try { await fsCommit([wSet('collector/refmap', { known: [...known].map(([k, v]) => ({ k, src: v.src, id: v.id })), fails: [...fails].filter(([, u]) => u > Date.now()).map(([k, u]) => ({ k, u })) }), wSet('collector/heartbeat', { t: Date.now(), chains })]); last = Date.now(); }
-      catch (e) { console.error('collector:', e.message); last = Date.now() - WRITE * 1000 + 30000; }
+      catch (e) { failed('collector:', e); last = Date.now() - every * 1000 + 30000; }
     }
     await sleep(POLL * 1000);
   }
@@ -775,7 +795,7 @@ function handleRequest(req, res) {
   if (u.pathname === '/api/route' && req.method === 'POST') return apiRoute(req, res);
   if (u.pathname.startsWith('/api/logo/')) return apiLogo(res, u.pathname.slice(10).toUpperCase());
   if (u.pathname === '/api/logo-check') return apiLogoCheck(res, u);
-  if (u.pathname === '/healthz') return send(res, 200, { ok: true, chains: [...cache.keys()], collector: !!SA });
+  if (u.pathname === '/healthz') return send(res, 200, { ok: true, chains: [...cache.keys()], collector: !!SA, ...health });
   if (u.pathname === '/' || u.pathname === '/index.html') return servePage(req, res);
   res.statusCode = 404; res.end('Not found');
 }
